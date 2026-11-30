@@ -6,7 +6,8 @@
 
 - `Connection for host ID local not found` 表示桌面端没有可用的本地 App Server 连接，不是远程额度不足。[OpenAI #62722](https://github.com/openai/codex/issues/62722) 记录了快速重开的同类错误；它是诊断线索，不能替代本机证据。
 - 用 `Get-AppxPackage OpenAI.Codex` 及其清单确认 Store/MSIX 入口；不要把 `codex.exe` CLI / App Server 或额度浮层当成桌面进程。确认 `chatgpt-desktop.exe` 执行别名可用。如果正在使用不同发行版，不强行套用本说明。
-- 仅读必要的新日志/错误分类，核实是否出现本地初始化、HTTPS/代理错误；不要上传原日志、命令行、账号、浏览器档案或订阅。
+- 仅读必要的桌面 Logs。对照本次主进程与它在同一日志运行标识下启动的 App Server 子进程，检查本地 stdio 握手、关闭与新窗口就绪的先后顺序。单独记录 HTTPS 和代理错误。对外仅保留事件类别与相对顺序，省略原日志、命令行、账号、浏览器档案或订阅。
+- 如果日志显示旧实例已断开本地 App Server 后又接到重开请求，先从应用或托盘菜单退出，待旧桌面进程全部退出后再重开。用可响应的窗口和本次本地握手验证恢复。若仍报错，记录冷启动的证据并保留现场。
 - 从 Clash 设置中确认 `mixed-port` 或 HTTP 代理端口与 loopback 监听；不是 SOCKS-only、控制器端口或随便猜的默认端口。先做下列无凭据探测，替换示例端口（保持 TLS 校验）：
 
 ```powershell
@@ -14,7 +15,7 @@ curl.exe --head --max-time 8 --noproxy '*' https://chatgpt.com/
 ```
 
 ```powershell
-curl.exe --head --max-time 8 --noproxy '' --proxy http://127.0.0.1:<PORT> https://chatgpt.com/
+curl.exe --head --max-time 8 --noproxy 'localhost,127.0.0.1,::1' --proxy http://127.0.0.1:<PORT> https://chatgpt.com/
 ```
 
 HTTP 有返回只证明抵达某个服务层；不把 HTTP 401/403、验证挑战或 CONNECT 成功当成账号、消息或额度通过。
@@ -66,8 +67,8 @@ powershell.exe -NoProfile -File '<LOCAL_LAUNCHER_PATH>' -ProxyPort <PORT>
 
 脚本每次解析当前 Store 包路径，不固定版本号。启动时为 Electron 设置 `--proxy-server`，为后端子进程设置 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`，`NO_PROXY` 只保留 loopback，并恢复当前调用进程环境。只接受本地端口；TCP 可连不表示该端口支持 HTTP 代理。脚本不会改注册表、Windows 系统代理、账号、权限、全局规则或安装目录。
 
-- 已打开的窗口会被激活；短时间关闭/重开会先等待，确认旧进程退出或稳定驻留托盘后再继续。没有强制结束进程，也不保证能消除所有应用自身崩溃。
-- **单实例规则：**如果已通过旧入口启动，带参数的启动可能只是把窗口唤回，不会给旧进程换代理。先保存工作，从应用/托盘菜单**退出**，等 Store 桌面进程结束，再用专用入口冷启动。关闭窗口不等于退出。
+- 先保存工作，从应用或托盘菜单退出，再用专用入口。启动器最多等待旧进程 15 秒，发现仍在运行就提示退出，避免启动请求交给正在关闭的实例或复用旧代理环境。
+- 启动器尝试启动一次，并检查返回的 PID 是否对应 Store 桌面程序。若无法确认，先看实际窗口与本次日志，避免立刻重复启动。进程出现后仍需检查窗口和 Clash 请求。
 
 ## 4. 分别验收启动、模型和额度
 
@@ -75,7 +76,7 @@ powershell.exe -NoProfile -File '<LOCAL_LAUNCHER_PATH>' -ProxyPort <PORT>
 
 | 项目 | 判断依据 |
 |---|---|
-| 桌面启动 | 从专用入口启动或重开实际桌面窗口，窗口可响应，本次没有相同弹窗；若只唤回旧进程，不算代理继承验证 |
+| 桌面启动 | 确认是专用入口启动的新进程，实际窗口可响应，且有本次本地 App Server 握手证据 |
 | 规则与进程代理 | 确认新 Store 进程带 scoped 参数并且 OpenAI 域名实际命中目标组；查看本机连接，仅记录域名、规则和结果 |
 | 模型可用 | 已授权的最小通用测试请求获得模型回复；区分桌面 GUI 与 CLI/后端实测。未授权发测试时不能以 HTTP 探测冒充对话成功 |
 | 额度可用 | 同一已登录账号的应用用量页或已安装额度工具在测试窗口内显示新鲜额度；确认刷新/时间变化，不把旧缓存当实时，也不安装额外工具或读取/导出凭据去查额度 |

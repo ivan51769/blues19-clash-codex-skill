@@ -19,8 +19,8 @@ def line(timestamp, message, logger='AppServerConnection', severity='info'):
     return stamp + ' ' + severity + ' ' + ('[' + logger + '] ' if logger else '') + message + '\n'
 
 
-def filename(pid, suffix=0):
-    return f'codex-desktop-{uuid.UUID(int=0)}-{pid}-t0-i1-010101-{suffix}.log'
+def filename(pid, suffix=0, session=0):
+    return f'codex-desktop-{uuid.UUID(int=session)}-{pid}-t0-i1-010101-{suffix}.log'
 
 
 class StartupCheckTests(unittest.TestCase):
@@ -58,6 +58,44 @@ class StartupCheckTests(unittest.TestCase):
         self.assertEqual(result['backend']['status'], 'ready_reported')
         self.assertTrue(result['backend']['pid_correlated'])
         self.assertEqual(result['computer_use']['status'], 'unknown')
+
+    def test_root_announcement_links_app_server_logs_in_the_same_session(self):
+        utility_pid = self.pid + 1
+        utility = self.root / filename(utility_pid)
+        handshake = 'initialize_handshake_result outcome=success transportKind=stdio'
+        self.append(line(self.started + 0.1, handshake), file=utility)
+        self.assertEqual(self.report()['backend']['status'], 'unknown')
+
+        announcement = f'App server utility started pid={utility_pid}'
+        self.append(line(self.started, announcement, logger='app-server-host'))
+        result = self.report()
+        self.assertEqual(result['backend']['status'], 'ready_reported')
+        self.assertTrue(result['backend']['pid_correlated'])
+        self.assertEqual(result['computer_use']['status'], 'unknown')
+        self.assertEqual(result['evidence_counts']['local_backend_handshake_success'], 1)
+
+    def test_utility_evidence_requires_fresh_announcement_from_root_and_same_session(self):
+        utility_pid = self.pid + 1
+        utility = self.root / filename(utility_pid)
+        wrong_session = self.root / filename(utility_pid, session=1)
+        unrelated = self.root / filename(self.pid + 2)
+        handshake = 'initialize_handshake_result outcome=success transportKind=stdio'
+        announcement = f'App server utility started pid={utility_pid}'
+        logger = 'app-server-host'
+        self.append(line(self.started - 1, announcement, logger=logger))
+        self.append(line(self.started, announcement, logger=logger), file=unrelated)
+        self.append(line(self.started, handshake), file=utility)
+        self.assertEqual(self.report()['backend']['status'], 'unknown')
+
+        utility.unlink()
+        self.append(line(self.started, announcement, logger=logger))
+        self.append(line(self.started, handshake), file=wrong_session)
+        self.append(line(self.started, handshake), file=unrelated)
+        self.append(line(self.started, 'sa_server_request_failed errorCode=ERR_CONNECTION_TIMED_OUT',
+                         logger='electron-message-handler'), file=utility)
+        result = self.report()
+        self.assertEqual(result['backend']['status'], 'unknown')
+        self.assertFalse(result['network']['request_timeout_observed'])
 
     def test_connected_marker_requires_local_stdio(self):
         for message in ['app_server_connection.state_changed hostId=remote initialized=true next=connected transport=stdio',

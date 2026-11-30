@@ -1,13 +1,13 @@
 ---
 name: clash-codex-optimizer
-description: 修复 Windows Store Codex 桌面启动报错（Connection for host ID local not found），用 Clash 规则模式和仅进程代理让 Codex 联网及刷新额度，无需全局模式、系统代理或 TUN。也支持明确要求的 Codex CLI、非 Store 桌面代理、国家/倍率分流和 Computer Use 初始化诊断。
+description: 诊断并规避 Windows Store Codex 快速重开故障（Connection for host ID local not found），检查 Clash 规则模式下的进程代理、联网和额度刷新。也支持 Codex CLI、非 Store 桌面代理、国家/倍率分流和 Computer Use 初始化诊断。
 ---
 
 # Codex 启动、额度与 Clash 规则分流
 
 ## 先选择最小改动路径
 
-- **Windows Store Codex 启动报错、只能开全局才联网或看不到额度**：默认走 [Windows Store 启动、规则分流与额度](references/windows-store.md)。先区分本地 App Server 和远程网络；有证据需要代理时，用 [专用启动器](assets/start-windows-store-codex.ps1) 绑定已确认的 loopback HTTP/mixed 端口，在当前订阅复用可用组；不默认改全局扩展或启用国家筛选。
+- **Windows Store Codex 启动报错、只能开全局才联网或看不到额度**：默认走 [Windows Store 启动、规则分流与额度](references/windows-store.md)。先检查本地 App Server 的退出和重开顺序，再独立确认远程网络；有证据需要代理时，用 [专用启动器](assets/start-windows-store-codex.ps1) 绑定已确认的 loopback HTTP/mixed 端口，在当前订阅复用可用组；不默认改全局扩展或启用国家筛选。
 - **明确要建国家自动组、按名称过滤倍率、配置非 Store Electron/Owl 或 CLI**：走下面的原有统一入口。若这条路径不需要，不替换已有 Clash 全局脚本。
 - **Computer Use 初始化问题**：仍按第 5 节分层诊断；本地连接可用不代表能力就绪。无论走哪条路径，分别验证窗口、代理、模型回复和额度新鲜度；未执行的项目写为未验证。
 
@@ -88,7 +88,7 @@ python -I "<skill-dir>/scripts/configure.py" --clash-dir "<Clash-data-dir>" --co
 - 核实完整路径、PID、父 PID、创建时间与唯一浏览器根身份，向其可见窗口发正常 `WM_CLOSE`。保存提示、拒绝退出、后台残留、身份不明/PID 复用、并发实例均停止，不强制结束进程、不点击保存提示、不关闭其他工具。
 - 关闭窗口后仍在托盘/后台不是正常退出完成：`close_timeout` 时停止，请用户从应用菜单/托盘“退出”，不强杀；没有新启动就标记网络 `not_checked`，不能说“没看到错误所以已恢复”。
 - 正常退出后只启动一次；早退、交接给未知新 PID或超时都停止，不再自动重启。不使用新的 user-data-dir 改变账号上下文。
-- 观察前捕获日志文件身份/EOF，只接受实际启动时刻之后且文件 PID 与新桌面 PID 匹配的事件。旧日志、无时间戳、轮转旧内容与非当前进程事件不能证明本次恢复。
+- 观察前捕获日志文件身份和末尾位置。新桌面主进程的日志可证明本次桌面事件。同一日志运行标识下，由该主进程的新日志明确记录启动的 App Server 子进程，只用于判断本地后端。所有事件都须晚于实际启动时刻或与之同时发生。
 - 默认观察 60 秒，`--readiness-timeout` 可设 0–120 秒。输出仅允许的事件类别/计数，无原始日志或 URL 查询。
 - 分开报告：配置保存、正常退出/新进程、后端连接、网络错误是否在观察窗出现、Computer Use 能力。**未观测到超时不等于网络全部恢复，后端 ready 不等于 Computer Use ready。**
 - 目前已知格式没有可靠的 Computer Use readiness 事件，因此自动报告 unknown，需从应用能力或获准的最小只读测试确认；不能因此改权限、账号、许可、策略或强制打开安全功能。
