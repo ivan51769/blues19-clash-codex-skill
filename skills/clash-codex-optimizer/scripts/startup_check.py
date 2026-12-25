@@ -5,7 +5,7 @@ backend readiness, TCP/HTTP responses and arbitrary Computer Use text NEVER
 establish Computer Use readiness. Raw records and paths are not returned.
 """
 
-from datetime import datetime, timezone
+from datetime import datetime
 import os
 import math
 from pathlib import Path
@@ -20,7 +20,8 @@ MAX_LINE = 16384
 MAX_BYTES = 1024 * 1024
 MAX_FILE_BYTES = 128 * 1024
 LINE = re.compile(r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\s+(info|warning|warn|error|debug)\s+(?:\[([^\]\r\n]+)\]\s+)?(.*)$')
-PID_FILE = re.compile(r'^codex-desktop-[0-9a-fA-F-]{36}-(\d+)-t\d+-i\d+-\d{6}-\d+\.log$')
+LOG_FILE = re.compile(r'^codex-desktop-([0-9a-fA-F-]{36})-(\d+)-t\d+-i\d+-\d{6}-\d+\.log$')
+UTILITY_STARTED = re.compile(r'^App server utility started pid=([1-9][0-9]{0,9})(?:\s|$)')
 
 
 def safe_path(path):
@@ -68,40 +69,39 @@ def list_logs(root):
 
 def capture(log_dir):
     """Capture file identities/EOF offsets without reading log contents."""
-    now = time.time()
-    if log_dir is None:
-        return {'root': None, 'files': {}, 'captured_at': now, 'bytes_read': 0, 'limited': False}
-    root = safe_path(log_dir)
-    files, limited = list_logs(root)
-    states = {}
-    for path, info in files:
-        states[str(path)] = {'identity': (info.st_dev, info.st_ino), 'offset': info.st_size, 'carry': b''}
-    return {'root': str(root), 'files': states, 'captured_at': now, 'bytes_read': 0, 'limited': limited}
+    cursor = {'root': None, 'files': {}, 'captured_at': time.time(), 'bytes_read': 0,
+              'limited': False, 'utilities': set()}
+    if log_dir is not None:
+        root = safe_path(log_dir)
+        files, cursor['limited'] = list_logs(root)
+        cursor['root'] = str(root)
+        for path, info in files:
+            cursor['files'][str(path)] = {
+                'identity': (info.st_dev, info.st_ino), 'offset': info.st_size, 'carry': b'',
+            }
+    return cursor
 
 
 def field(message, key, value):
     return re.search(r'(?:^|\s)' + re.escape(key) + r'=(?:' + re.escape(value) + r'|"' + re.escape(value) + r'")(?:\s|$)', message) is not None
 
 
-def classify(line, not_before, expected_pid, source_pid, now=None):
-    """Return a whitelisted event code, never original text/metadata.
-
-    PID is taken only from the known desktop log filename, not untrusted message
-    values. Unknown filename formats remain unattributed instead of ready.
-    """
-    if type(expected_pid) is not int or expected_pid <= 0 or source_pid != expected_pid:
-        return None
+def fresh_record(line, not_before, now):
     match = LINE.fullmatch(line)
     if not match:
         return None
-    timestamp, severity, logger, message = match.groups()
+    timestamp, _, logger, message = match.groups()
     try:
-        event_time = datetime.fromisoformat(timestamp.replace('Z', '+00:00')).astimezone(timezone.utc).timestamp()
+        event_at = datetime.fromisoformat(timestamp.replace('Z', '+00:00')).timestamp()
     except ValueError:
         return None
-    now = time.time() if now is None else now
-    if event_time < not_before or event_time > now + 5:
-        return None
+    if not_before <= event_at <= now + 5:
+        return event_at, logger, message
+    return None
+
+
+def classify(logger, message, *, backend_only):
+    """Return a whitelisted event code, never original text/metadata."""
     if logger == 'AppServerConnection':
         if message.startswith('initialize_handshake_result ') and field(message, 'outcome', 'success') and field(message, 'transportKind', 'stdio'):
             return 'local_backend_handshake_success'
@@ -110,6 +110,8 @@ def classify(line, not_before, expected_pid, source_pid, now=None):
                 return 'local_backend_connected'
             if field(message, 'initialized', 'false'):
                 return 'local_backend_not_initialized'
+    if backend_only:
+        return None
     if logger == 'electron-message-handler':
         if message.startswith('sa_server_request_failed ') and field(message, 'errorCode', 'ERR_CONNECTION_TIMED_OUT'):
             return 'desktop_request_timeout'
@@ -138,7 +140,19 @@ def observe(cursor, *, expected_pid, not_before, report=None):
     if report['network']['status'] == 'not_checked':
         report['network']['status'] = 'not_observed_in_window'
     report['scan_limited'] = report['scan_limited'] or limited or cursor['limited']
+    attributed = []
     for path, info in files:
+        match = LOG_FILE.fullmatch(path.name)
+        if match:
+            run, pid = match.groups()
+            attributed.append((path, info, run.lower(), int(pid)))
+    # Read the root logs first so a utility file that flushed earlier can still
+    # be attributed. Leave unknown files unread until their PID is announced.
+    attributed.sort(key=lambda item: item[3] != expected_pid)
+    for path, info, run, source_pid in attributed:
+        is_root = source_pid == expected_pid
+        if not is_root and (run, source_pid) not in cursor['utilities']:
+            continue
         if cursor['bytes_read'] >= MAX_BYTES:
             report['scan_limited'] = True
             break
@@ -166,18 +180,23 @@ def observe(cursor, *, expected_pid, not_before, report=None):
         if len(state['carry']) > MAX_LINE:
             state['carry'] = b''
             report['scan_limited'] = True
-        pid_match = PID_FILE.fullmatch(path.name)
-        source_pid = int(pid_match.group(1)) if pid_match else None
+        now = time.time()
         for raw in parts:
             if len(raw) > MAX_LINE:
                 report['scan_limited'] = True
                 continue
-            event = classify(raw.decode('utf-8', errors='replace').rstrip('\r'), not_before, expected_pid, source_pid)
+            record = fresh_record(raw.decode('utf-8', errors='replace').rstrip('\r'), not_before, now)
+            if record is None:
+                continue
+            event_at, logger, message = record
+            if is_root and logger == 'app-server-host':
+                utility = UTILITY_STARTED.match(message)
+                if utility:
+                    cursor['utilities'].add((run, int(utility.group(1))))
+            event = classify(logger, message, backend_only=not is_root)
             if event is None:
                 continue
             report['evidence_counts'][event] = report['evidence_counts'].get(event, 0) + 1
-            timestamp = LINE.fullmatch(raw.decode('utf-8', errors='replace').rstrip('\r')).group(1)
-            event_at = datetime.fromisoformat(timestamp.replace('Z', '+00:00')).timestamp()
             if event in ('local_backend_handshake_success', 'local_backend_connected', 'local_backend_not_initialized'):
                 if event_at >= cursor.get('backend_at', -1):
                     cursor['backend_at'] = event_at
@@ -210,8 +229,11 @@ def watch(cursor, *, expected_pid, not_before, timeout=60, interval=0.5):
     report = empty_report()
     while True:
         report = observe(cursor, expected_pid=expected_pid, not_before=not_before, report=report)
-        if (cursor['root'] is None or report['network']['status'] == 'timeout_observed'
-                or cursor['bytes_read'] >= MAX_BYTES or time.monotonic() >= deadline):
+        if (cursor['root'] is None or cursor['bytes_read'] >= MAX_BYTES
+                or time.monotonic() >= deadline):
+            break
+        if (report['network']['status'] == 'timeout_observed'
+                and report['backend']['status'] == 'ready_reported'):
             break
         time.sleep(min(interval, max(0, deadline - time.monotonic())))
     report['observation_seconds'] = round(time.monotonic() - began, 3)
